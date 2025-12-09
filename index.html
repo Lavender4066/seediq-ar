@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>賽德克族服飾 WebAR（脖部對齊版，臉部檢測）</title>
+  <style>
+    html, body { margin:0; height:100%; background:#000; overflow:hidden; }
+    video, canvas {
+      position:absolute; left:50%; top:50%;
+      transform:translate(-50%, -50%) scaleX(-1); /* 前鏡頭鏡像 */
+    }
+    #hud {
+      position:fixed; left:10px; top:10px; z-index:9998;
+      background:rgba(0,0,0,.5); color:#0f0; font:12px/1.4 monospace;
+      padding:8px; border-radius:8px; max-width:60vw;
+    }
+    #errbox {
+      position:fixed; right:10px; top:10px; z-index:9999;
+      background:#300; color:#fff; font:12px/1.4 monospace;
+      padding:8px; border-radius:8px; max-width:60vw; display:none;
+    }
+    #bar {
+      position:fixed; left:0; right:0; bottom:0; z-index:9997;
+      text-align:center; color:#fff; font-family:system-ui, -apple-system, Segoe UI, Roboto;
+      background:linear-gradient(transparent, rgba(0,0,0,.6)); padding:10px;
+    }
+    button {
+      background:#fff; border:none; border-radius:8px; padding:6px 12px; margin:0 6px; cursor:pointer;
+    }
+  </style>
+</head>
+<body>
+  <video id="video" playsinline></video>
+  <canvas id="canvas"></canvas>
+
+  <div id="hud">狀態：初始化中…</div>
+  <div id="errbox"></div>
+
+  <div id="bar">
+    <button id="btnInfo">了解賽德克族服飾文化</button>
+    <button id="btnShot">拍照下載</button>
+    <div id="info" style="display:none;margin-top:6px">
+      賽德克族服飾以紅、黑條紋為主，象徵勇氣、榮耀與家族精神。
+    </div>
+  </div>
+
+  <!-- MediaPipe（固定版本） -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/pose.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/face_mesh.min.js"></script>
+
+  <script>
+  // —— 錯誤顯示 —— 
+  window.onerror = (msg, src, line, col, err) => {
+    const box = document.getElementById('errbox');
+    box.style.display = 'block';
+    box.textContent = '[ERROR] ' + msg + ' @ ' + (src||'') + ' ' + line + ':' + col;
+    console.error('[ERROR]', msg, src, line+':'+col, err);
+  };
+
+  const hud = document.getElementById('hud');
+  const errbox = document.getElementById('errbox');
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // 服飾圖片（脖子以下）
+  const garment = new Image();
+  garment.src = 'dress.png'; // 確保 dress.png 和 index.html 同層
+  garment.onload = () => console.log('garment OK', garment.naturalWidth, garment.naturalHeight);
+  garment.onerror = () => {
+    errbox.style.display = 'block';
+    errbox.textContent = '找不到 dress.png，請放在與 index.html 同層，檔名完全一致。';
+  };
+
+  // UI
+  document.getElementById('btnInfo').onclick = () => {
+    const d = document.getElementById('info');
+    d.style.display = (d.style.display === 'none' ? 'block' : 'none');
+  };
+  document.getElementById('btnShot').onclick = () => {
+    const a = document.createElement('a');
+    a.download = 'snapshot.png';
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+  };
+
+  // 相機
+  async function initCamera() {
+    hud.textContent = '狀態：等待相機權限…';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: {ideal: 1280}, height: {ideal: 720} },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    hud.textContent = `狀態：相機啟動 (${canvas.width}x${canvas.height})，載入模型…`;
+  }
+
+  // 這裡儲存 pose 和 facemesh 的最新結果
+  let lastPoseLandmarks = null;
+  let lastFaceLandmarks = null;
+
+  function drawFrame(resultsPose, resultsFace) {
+    // 背景：相機畫面（鏡像）
+    ctx.save();
+    ctx.scale(-1, 1);
+    ctx.drawImage(resultsPose.image, -canvas.width, 0, canvas.width, canvas.height);
+    ctx.restore();
+
+    const lm = resultsPose.poseLandmarks;
+    if (!lm) {
+      hud.textContent = '狀態：未偵測到人體（請上半身入鏡、光線充足）';
+      return;
+    }
+
+    const L = lm[11], R = lm[12];   // 左/右肩
+    if (!L || !R) {
+      hud.textContent = '狀態：未偵測到肩膀點（再靠近或調角度）';
+      return;
+    }
+
+    // 轉像素座標（鏡像，故 x 反射）
+    const Lx = (1 - L.x) * canvas.width,  Ly = L.y * canvas.height;
+    const Rx = (1 - R.x) * canvas.width,  Ry = R.y * canvas.height;
+
+    // 幾何（服飾位置與旋轉）
+    const dx = Rx - Lx, dy = Ry - Ly;
+    const shoulderDist = Math.hypot(dx, dy);
+    const angle = Math.atan2(dy, dx);
+    const cx = (Lx + Rx) / 2;
+    let cy = (Ly + Ry) / 2 + shoulderDist * 0.20;  // 增加向下移動的距離，避免服飾遮擋頭部
+
+    // 若偵測到臉部，調整服飾的顯示位置
+    if (lastFaceLandmarks) {
+      // 計算臉部的位置
+      const faceTop = lastFaceLandmarks[10]; // 鼻尖點
+      const faceBottom = lastFaceLandmarks[152]; // 下巴點
+
+      // 限制服飾圖片的開始位置，確保它不會覆蓋臉部
+      cy = Math.max(cy, faceBottom.y * canvas.height + 30);  // 服飾從下巴下方開始
+    }
+
+    const w = shoulderDist * 1.6;
+    const h = w * (garment.height / garment.width);
+
+    // —— 先畫「服飾」在上層 ——
+    if (garment.complete && garment.naturalWidth > 0) {
+      ctx.save();
+      ctx.translate(cx, cy + 50);  // 直接將服飾下移 50%
+      ctx.rotate(angle);
+      ctx.drawImage(garment, -w/2, -h*0.35, w, h);
+      ctx.restore();
+    }
+
+    hud.textContent = '狀態：運作中（肩膀位置已標註）';
+  }
+
+  async function main() {
+    try {
+      await initCamera();
+    } catch (e) {
+      errbox.style.display = 'block';
+      errbox.textContent = '相機權限被拒或不可用：' + e.message;
+      throw e;
+    }
+
+    // Pose：負責肩膀幾何（放衣服）
+    let pose = new Pose({
+      locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/${f}`
+    });
+    pose.setOptions({
+      modelComplexity: 1,
+      smoothLandmarks: true,
+      enableSegmentation: false,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    // FaceMesh：負責臉部幾何（用來限制服飾顯示區域）
+    let faceMesh = new FaceMesh({
+      locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${f}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: false,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    // 顯示結果
+    pose.onResults(drawFrame);
+    faceMesh.onResults(resultsFace => {
+      lastFaceLandmarks = resultsFace.multiFaceLandmarks ? resultsFace.multiFaceLandmarks[0] : null;
+    });
+
+    // 逐幀把畫面送給 Pose 和 FaceMesh 模型
+    const camera = new Camera(video, {
+      onFrame: async () => {
+        await faceMesh.send({ image: video });
+        await pose.send({ image: video });
+      },
+      width: canvas.width,
+      height: canvas.height
+    });
+    camera.start();
+    hud.textContent = '狀態：模型已啟動，偵測中…';
+  }
+
+  main();
+  </script>
+</body>
+</html>
+
+
+
